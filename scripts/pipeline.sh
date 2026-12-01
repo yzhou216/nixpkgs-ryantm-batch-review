@@ -20,6 +20,11 @@ if [ ! -e nixpkgs/.git ]; then
 	git -C "$NIXPKGS_REPO" fetch -q upstream master:refs/remotes/upstream/master
 	git -C "$NIXPKGS_REPO" worktree add -q --detach "$W/nixpkgs" upstream/master
 fi
+# Age-based /tmp cleaning can delete old files inside the clone, such as
+# .git/config, which leaves it without a remote.  Move such a clone aside.
+if [ -d fork ] && ! git -C fork remote get-url origin >/dev/null 2>&1; then
+	mv fork "fork.broken.$(date +%s)"
+fi
 if [ ! -d fork/.git ]; then
 	git clone -q --single-branch -b batch-review "https://github.com/$FORK.git" fork
 fi
