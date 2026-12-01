@@ -83,6 +83,13 @@ const SAFETY: &[(&str, &str)] = &[
     ("r-ryantm comment only", r#"(?m)^COMMENT_ONLY_AUTHORS = \{"r-ryantm"\}$"#),
     ("x86_64-darwin off", r#"(?m)^\s*"x86_64-darwin": "no",$"#),
     ("aarch64-darwin sandboxed", r#"(?m)^\s*"aarch64-darwin": "yes_sandbox_true",$"#),
+    ("batch results silent", r#"(?m)^\s*"post-result": "false",$"#),
+];
+// Lines of review/report.nu on the fork's main branch that keep a follow-up from
+// posting failures the pull request already lists (maintainer request, 2026-11-30)
+const REPORT_SAFETY: &[(&str, &str)] = &[
+    ("known failures read", r"(?m)^let known = .*known-failures \$inputs\.pr"),
+    ("follow-up posts only new failures", r"(?m)^\s*not \$follow_up or \(\$known != null and \(\$new_systems \| is-not-empty\)\)$"),
 ];
 
 static BUMP: LazyLock<Regex> =
@@ -98,6 +105,7 @@ static PYTHON_SET: LazyLock<Regex> =
 static COMMIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"Commit:\s*\[?`([0-9a-f]{7,40})`").unwrap());
 static ROUND: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)^batch-review: queue the (.+) r-ryantm round$").unwrap());
+static FAILED_ON: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"failed on ([A-Za-z0-9_-]+)").unwrap());
 
 fn main() -> ExitCode {
     let raw: Vec<String> = env::args().skip(1).collect();
@@ -661,6 +669,7 @@ fn classify(
     d: Option<&Detail>,
     master_versions: &HashMap<String, Value>,
     index: &HashMap<String, Vec<Target>>,
+    fork_reviewed: &HashMap<u64, String>,
 ) -> Classified {
     let base = Classified {
         number: p.number,
@@ -699,6 +708,8 @@ fn classify(
     let master_ahead = master.as_deref().is_some_and(|v| v != old && upgrade && compare(v, new) != Ordering::Less);
     let has_result_for_head =
         d.results.iter().any(|r| r.commit.as_deref().is_some_and(|c| d.head.starts_with(c)));
+    // A batch review posts nothing, so its dispatched record is what marks the head as reviewed
+    let reviewed_by_fork = fork_reviewed.get(&p.number).is_some_and(|head| *head == d.head);
     let within = |b: &Option<String>, set: &[&str]| b.as_deref().is_some_and(|v| set.contains(&v));
     let zero = |b: &Option<String>| b.as_deref() == Some("0");
     let small = within(&base.linux, SMALL) && (within(&base.darwin, SMALL) || zero(&base.darwin))
@@ -722,6 +733,8 @@ fn classify(
         "merge conflict".into()
     } else if has_result_for_head {
         "has result for head".into()
+    } else if reviewed_by_fork {
+        "reviewed by fork".into()
     } else {
         "review".into()
     };
@@ -741,10 +754,19 @@ fn cmd_classify(dir: &Path) -> Res<()> {
     let details: BTreeMap<u64, Detail> = load(dir.join("details.json"))?;
     let master_versions: HashMap<String, Value> = load(dir.join("versions_x86_64-linux.json"))?;
     let index = bump_index(&prs);
+    // Heads that a review from the fork already built, so that silent reviews are not repeated
+    let state: Value = load(work().join("fork/state.json")).unwrap_or(Value::Null);
+    let reviewed: HashMap<u64, String> = state["records"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, r)| !r["run_id"].is_null())
+        .filter_map(|(n, r)| Some((n.parse().ok()?, r["head"].as_str()?.to_string())))
+        .collect();
     let out: Vec<Classified> = prs
         .iter()
         .filter(|p| p.by_ryantm())
-        .map(|p| classify(p, details.get(&p.number), &master_versions, &index))
+        .map(|p| classify(p, details.get(&p.number), &master_versions, &index, &reviewed))
         .collect();
     save(dir.join("classified.json"), &out)?;
     let counts = out.iter().fold(BTreeMap::<String, usize>::new(), |mut counts, r| {
@@ -918,8 +940,10 @@ fn pr_state(n: u64) -> Res<PrState> {
 }
 
 /// Explains a failed batch review from its job annotations and suggests what
-/// to do.  The only action ever suggested is a re-run of the failed jobs,
-/// which posts the result comment and nothing else.
+/// to do.  Batch reviews stay silent, so a failed system is named in an
+/// annotation and a follow-up run reports it, while an infrastructure failure
+/// is retried by the dispatcher.  The only manual action ever suggested is a
+/// re-run of failed jobs of an older run that still posted its result.
 fn diagnose(run: &Value) -> Res<(String, String, String)> {
     let fork = fork();
     let id = run["id"].to_string();
@@ -945,7 +969,6 @@ fn diagnose(run: &Value) -> Res<(String, String, String)> {
         .collect::<Vec<_>>()
         .join(" | ");
     let summary = jobs.iter().map(|j| format!("{}={}", s(&j["name"]), s(&j["conclusion"]))).collect::<Vec<_>>().join(", ");
-    let rerun = format!("gh run rerun {id} --failed -R {fork}");
     let title = s(&run["title"]);
     let Some(n) = title.strip_prefix("review #").and_then(|n| n.parse::<u64>().ok()) else {
         return Ok((summary, notes, "malformed PR input, not a batch record: ignore".into()));
@@ -953,7 +976,17 @@ fn diagnose(run: &Value) -> Res<(String, String, String)> {
     let pr = pr_state(n)?;
     let only_report = failed.iter().all(|j| j["name"] == "report") && !failed.is_empty();
     let has = |k: &str| notes.contains(k);
-    let action = if pr.has_result {
+    let systems: Vec<String> = FAILED_ON.captures_iter(&notes).map(|c| c[1].to_string()).collect();
+    let action = if !systems.is_empty() {
+        format!(
+            "new build failure on {}: the dispatcher reviews it alone and posts only if a failure the PR does not list yet comes back",
+            systems.join(", ")
+        )
+    } else if has("known failures on") {
+        "every failed package is already listed as failing on the PR (r-ryantm's report or an earlier result): nothing to do".into()
+    } else if has("could not read the pull request") {
+        "the report could not read the PR, so it posted nothing: leave".into()
+    } else if pr.has_result {
         "result for the current head exists: nothing to do".to_string()
     } else if pr.state != "OPEN" {
         format!("PR {}: nothing to do", pr.state.to_lowercase())
@@ -972,10 +1005,10 @@ fn diagnose(run: &Value) -> Res<(String, String, String)> {
                 minutes(longest)
             )
         } else {
-            format!("runner lost at unchanged head: {rerun}")
+            "runner lost at unchanged head: leave, the dispatcher retries it".into()
         }
     } else if only_report {
-        format!("only the report failed: {rerun} posts the result")
+        "only the report failed: a result comment is wanted, otherwise leave it".into()
     } else {
         "job failed without an infrastructure cause (build broke the job, or nixpkgs-review timed out): leave".into()
     };
@@ -1113,6 +1146,15 @@ fn cmd_dispatch(args: &Args) -> Res<()> {
         .collect();
     if !broken.is_empty() {
         return Err(format!("refusing: dispatch.py changed ({}); ask the user before queueing", broken.join(", ")).into());
+    }
+    let report = gh(&["api", "-H", "Accept: application/vnd.github.raw", &format!("repos/{fork}/contents/review/report.nu?ref=main")])?;
+    let broken: Vec<&str> = REPORT_SAFETY
+        .iter()
+        .filter(|(_, pattern)| !Regex::new(pattern).is_ok_and(|re| re.is_match(&report)))
+        .map(|(name, _)| *name)
+        .collect();
+    if !broken.is_empty() {
+        return Err(format!("refusing: review/report.nu on main changed ({}); ask the user before queueing", broken.join(", ")).into());
     }
     let classified_path = dir.join("classified.json");
     if fs::metadata(&classified_path)?.modified()?.elapsed()? > Duration::from_secs(3 * 3600) {

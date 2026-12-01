@@ -6,7 +6,7 @@ SPDX-License-Identifier: 0BSD OR CC0-1.0
 
 # Failed and odd review runs
 
-Judge a review by its comment, not the run conclusion.  A run with conclusion `success` and a ❌ comment is a normal result (packages failed); nothing to do.
+Batch reviews are silent since 2026-11-30.  A run with conclusion `success` and no comment is a normal result.  A run with conclusion `failure` and a `failed on <system>` annotation means a package failed to build on that system that the PR does not list as failing yet; the dispatcher then reviews that system alone, and the follow-up posts a comment only if such a new failure comes back.  A `known failures on <system>` annotation means every failure there is already listed, usually in r-ryantm's own report, so nothing gets posted.  Runs from before that date still post their result comment, so judge those by their comment.
 
 `nrgha.rs status` classifies failed batch runs from job annotations.  The table explains each cause.
 
@@ -16,19 +16,22 @@ Judge a review by its comment, not the run conclusion.  A run with conclusion `s
 | `exceeded the maximum execution time` | GitHub 6-hour job limit | none; heavy |
 | `exit code 143` | job killed (memory or time) | none; heavy |
 | `was not acquired by Runner` (Darwin) | macOS runner shortage | none; dispatcher retries with backoff |
-| `shutdown signal` | GitHub took the runner away | rerun failed jobs once |
-| `lost communication`, failed job ran under 60 min | runner loss | rerun failed jobs once |
+| `shutdown signal` | GitHub took the runner away | none; dispatcher retries it |
+| `lost communication`, failed job ran under 60 min | runner loss | none; dispatcher retries it |
 | `lost communication`, failed job ran over 60 min | big build exhausted disk or memory | none; heavy |
 | same runner loss on attempt 2 | repeat | none; heavy |
-| only the `report` job failed (codeload timeout) | result built, not posted | rerun failed jobs |
+| report job failed with `failed on <system>` | a package failed to build that the PR does not list | none; the dispatcher reviews the system alone and posts only if a new failure comes back |
+| report job failed with only `known failures on <system>` | every failure is already listed on the PR | none; nothing is posted |
+| report job failed with `could not read the pull request` | GitHub API error while comparing failures | none; nothing was posted |
+| only the `report` job failed without such an annotation | older result built, not posted (codeload timeout) | rerun failed jobs only if the comment is wanted |
 | review job failed, report skipped, no infra annotation | the build broke the job (nixpkgs-review 180-min timeout, eccodes symlink errors) | none; no comment is posted |
 | `Timeout exceeded: No evaluation seems to be available on GitHub` | CI evaluation expired | none; dispatcher uses `--eval local` |
 | title `review ##N` | manual run with `pr=#N`, not a batch record | ignore |
 
 ## Rerun rules
 
-- Command: `gh run rerun RUN_ID --failed -R "$FORK"`.  It keeps the passing systems and reuses the prepare job's PR JSON (same merge commit), then the report posts one comment.
-- Only when: PR open, no result for the current head, head commit older than the run (`nrgha.rs status` checks all three), and the run was comment-only.  Batch runs are comment-only since 2026-11-11; never rerun an older approve-mode run, since a rerun keeps its approval.
+- Command: `gh run rerun RUN_ID --failed -R "$FORK"`.  It keeps the passing systems and reuses the prepare job's PR JSON (same merge commit), then the report posts one comment on runs from before 2026-11-30.  A silent batch run posts nothing when re-run, so this is not how results are reported now.
+- Only when: PR open, no result for the current head, head commit older than the run (`nrgha.rs status` checks all three), and the run was comment-only.  Batch runs are comment-only and silent since 2026-11-30; never rerun an older approve-mode run, since a rerun keeps its approval.
 - Do not grep full job logs to classify: they reach millions of lines, and words like "shutdown" appear in build output.  Annotations are enough.
 
 ## Darwin results that are not package bugs
