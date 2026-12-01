@@ -85,6 +85,8 @@ const SAFETY: &[(&str, &str)] = &[
     ("aarch64-darwin sandboxed", r#"(?m)^\s*"aarch64-darwin": "yes_sandbox_true",$"#),
     ("batch results silent", r#"(?m)^\s*"post-result": "false",$"#),
 ];
+// Steps of a review job that run before nixpkgs-review, as SETUP_STEPS in dispatch.py
+const SETUP_STEPS: &[&str] = &["setup nu", "setup nix"];
 // Lines of review/report.nu on the fork's main branch that keep a follow-up from
 // posting failures the pull request already lists (maintainer request, 2026-11-30)
 const REPORT_SAFETY: &[(&str, &str)] = &[
@@ -754,13 +756,18 @@ fn cmd_classify(dir: &Path) -> Res<()> {
     let details: BTreeMap<u64, Detail> = load(dir.join("details.json"))?;
     let master_versions: HashMap<String, Value> = load(dir.join("versions_x86_64-linux.json"))?;
     let index = bump_index(&prs);
-    // Heads that a review from the fork already built, so that silent reviews are not repeated
+    // Heads that a review from the fork already built, so that silent reviews are not repeated.
+    // A run on which the dispatcher gave up for an infrastructure reason never built the
+    // head, so it is queued again.
     let state: Value = load(work().join("fork/state.json")).unwrap_or(Value::Null);
+    let built = |r: &Value| {
+        r["final"].as_str().is_none_or(|f| !["setup,", "no runner,", "prepare,"].iter().any(|k| f.starts_with(k)))
+    };
     let reviewed: HashMap<u64, String> = state["records"]
         .as_object()
         .into_iter()
         .flatten()
-        .filter(|(_, r)| !r["run_id"].is_null())
+        .filter(|(_, r)| !r["run_id"].is_null() && built(r))
         .filter_map(|(n, r)| Some((n.parse().ok()?, r["head"].as_str()?.to_string())))
         .collect();
     let out: Vec<Classified> = prs
@@ -951,7 +958,7 @@ fn diagnose(run: &Value) -> Res<(String, String, String)> {
         "api",
         &format!("repos/{fork}/actions/runs/{id}/jobs?filter=latest"),
         "-q",
-        ".jobs[] | {id, name, conclusion, started_at, completed_at}",
+        ".jobs[] | {id, name, conclusion, started_at, completed_at, failed_steps: [.steps[]? | select(.conclusion == \"failure\") | .name]}",
     ])?;
     let failed: Vec<&Value> = jobs.iter().filter(|j| j["conclusion"] == "failure").collect();
     let longest = failed
@@ -976,6 +983,12 @@ fn diagnose(run: &Value) -> Res<(String, String, String)> {
     let pr = pr_state(n)?;
     let only_report = failed.iter().all(|j| j["name"] == "report") && !failed.is_empty();
     let has = |k: &str| notes.contains(k);
+    // Review jobs that died while setting up Nix or Nushell never ran nixpkgs-review
+    let setup_only = !failed.is_empty()
+        && failed.iter().all(|j| {
+            let steps: Vec<&str> = j["failed_steps"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            s(&j["name"]).starts_with("review") && !steps.is_empty() && steps.iter().all(|st| SETUP_STEPS.contains(st))
+        });
     let systems: Vec<String> = FAILED_ON.captures_iter(&notes).map(|c| c[1].to_string()).collect();
     let action = if !systems.is_empty() {
         format!(
@@ -990,6 +1003,8 @@ fn diagnose(run: &Value) -> Res<(String, String, String)> {
         "result for the current head exists: nothing to do".to_string()
     } else if pr.state != "OPEN" {
         format!("PR {}: nothing to do", pr.state.to_lowercase())
+    } else if setup_only {
+        "setup of Nix or Nushell failed before nixpkgs-review (rmz download, for example): the dispatcher re-runs it, and once it gives up the next round queues it again".into()
     } else if has("was not acquired by Runner") {
         "no macOS runner: the dispatcher retries it with backoff".into()
     } else if has("exceeded the maximum execution time") || has("exit code 143") {

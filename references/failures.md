@@ -17,6 +17,7 @@ Batch reviews are silent since 2026-11-30.  A run with conclusion `success` and 
 | `exit code 143` | job killed (memory or time) | none; heavy |
 | `was not acquired by Runner` (Darwin) | macOS runner shortage | none; dispatcher retries with backoff |
 | `shutdown signal` | GitHub took the runner away | none; dispatcher retries it |
+| review job failed in step `setup nix` or `setup nu`, usually `exit code 2` | runner setup broke before nixpkgs-review, such as `nothing-but-nix` getting an error page instead of `rmz` from GitHub releases | none; dispatcher re-runs the failed jobs, and once it gives up the next round queues the PR again.  Round 49 (2026-12-01) predates this: its 14 such PRs (595789 595821 595832 595833 595882 595893 595900 595910 595923 595926 595929 595941 595944 595977) carry a plain `exit code 2` final, so pass the still-open ones to `$NRGHA dispatch N...` |
 | `lost communication`, failed job ran under 60 min | runner loss | none; dispatcher retries it |
 | `lost communication`, failed job ran over 60 min | big build exhausted disk or memory | none; heavy |
 | same runner loss on attempt 2 | repeat | none; heavy |
