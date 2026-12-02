@@ -31,7 +31,8 @@ fi
 
 echo "== nixpkgs master"
 git -C "$NIXPKGS_REPO" fetch -q upstream master:refs/remotes/upstream/master
-git -C nixpkgs checkout -q --detach upstream/master
+# -f restores tracked files that /tmp cleaning deleted
+git -C nixpkgs checkout -q -f --detach upstream/master
 git -C nixpkgs log -1 --format='%h %s'
 
 echo "== open PRs"
