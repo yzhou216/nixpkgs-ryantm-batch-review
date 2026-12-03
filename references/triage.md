@@ -33,5 +33,5 @@ Goal: unread count near zero, with only threads that need the user left unread. 
 - Key threads by API path, `OWNER/REPO/pulls/N` or `OWNER/REPO/issues/N`.  Bare numbers collide across repositories, and pulls versus issues matters: a wrong path once unsubscribed a PR instead of the issue the user meant to keep.
 - Never post, hide, review or re-run anything during triage.  Triage changes only subscriptions and read state.
 - When a follow-up is scheduled, mark its thread done right away, not after the result arrives (the user insisted, 2026-10-24).  The result comment brings the thread back later; that is expected.
-- Unsubscribing needs the `notifications` token scope.  Send one mutation per request; batched mutations failed.
+- The GraphQL unsubscription and marking done need the `notifications` token scope.  Without it, `notif-clear` unsubscribes through REST (`PUT notifications/threads/ID/subscription` with `ignored=true`, which GitHub records as UNSUBSCRIBED; it reads the state back and stops otherwise) and marks threads read, which empties the unread count but leaves them in the inbox.  `gh auth refresh -h github.com -s notifications` restores the scope.  Send one mutation per request; batched mutations failed.
 - Threads that changed after the scan are skipped by `notif-clear`; rescan and decide again.

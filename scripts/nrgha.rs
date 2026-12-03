@@ -1425,11 +1425,36 @@ fn cmd_notif_scan(args: &Args) -> Res<()> {
 
 const UNSUBSCRIBE: &str = "mutation($id: ID!) { updateSubscription(input: {subscribableId: $id, state: UNSUBSCRIBED}) \
                            { subscribable { viewerSubscription } } }";
+const SUBSCRIPTION: &str = "query($id: ID!) { node(id: $id) { ... on Subscribable { viewerSubscription } } }";
 
-/// Applies a scan's triage.  CLEAR unsubscribes (needs the notifications
-/// token scope) and marks the thread done, DONE only marks it done, and LOOK
-/// threads stay untouched unless overridden.  Threads that changed after the
-/// scan are skipped.
+/// Reports whether the gh token holds the notifications scope, read from the
+/// `X-OAuth-Scopes` header of a cheap request.
+fn has_notifications_scope() -> Res<bool> {
+    Ok(gh_with(&["api", "-i", "rate_limit"], None, 3)?
+        .lines()
+        .take_while(|l| !l.trim().is_empty())
+        .find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("x-oauth-scopes")).map(|(_, v)| v.to_string()))
+        .is_some_and(|v| v.split(',').any(|s| s.trim() == "notifications")))
+}
+
+/// Unsubscribes from a thread without the notifications scope.  The REST
+/// thread subscription call with `ignored=true` is documented as a mute, but
+/// GitHub records it as a plain unsubscription; the GraphQL state is read
+/// back, and anything other than UNSUBSCRIBED stops the run.
+fn unsubscribe_rest(thread: &str, node_id: &str) -> Res<String> {
+    gh_with(&["api", "-X", "PUT", &format!("notifications/threads/{thread}/subscription"), "-F", "ignored=true"], None, 3)?;
+    let state = s(&graphql_with(SUBSCRIPTION, json!({ "id": node_id }), 3)?["node"]["viewerSubscription"]).to_string();
+    match state.as_str() {
+        "UNSUBSCRIBED" => Ok(state),
+        _ => Err(format!("thread {thread} is {state} after the REST unsubscription, stopping").into()),
+    }
+}
+
+/// Applies a scan's triage.  CLEAR unsubscribes and marks the thread done,
+/// DONE only marks it done, and LOOK threads stay untouched unless
+/// overridden.  Threads that changed after the scan are skipped.  Without
+/// the notifications token scope, unsubscribing goes through REST and
+/// threads are marked read instead of done, since marking done needs it.
 fn cmd_notif_clear(args: &Args) -> Res<()> {
     let scan: Vec<Thread> = load(args.pos(0)?)?;
     let keys: BTreeSet<&str> = scan.iter().map(|t| t.key.as_str()).collect();
@@ -1443,6 +1468,11 @@ fn cmd_notif_clear(args: &Args) -> Res<()> {
     }
     let chosen: HashMap<&str, &str> = overrides.iter().map(|(k, a)| (k.as_str(), *a)).collect();
     let apply = args.has("--apply");
+    let scoped = has_notifications_scope()?;
+    if !scoped {
+        println!("token lacks the notifications scope: unsubscribing through REST and marking threads read, not done");
+    }
+    let (finish, finished) = if scoped { ("DELETE", "done") } else { ("PATCH", "read") };
     let current: HashMap<String, String> = unread_threads(".[] | {id, updated_at}")?
         .iter()
         .map(|t| (s(&t["id"]).to_string(), s(&t["updated_at"]).to_string()))
@@ -1459,14 +1489,15 @@ fn cmd_notif_clear(args: &Args) -> Res<()> {
             _ if !apply => "planned".into(),
             _ => {
                 let subscription = match (action, &t.node_id) {
-                    ("CLEAR", Some(id)) => s(&graphql_with(UNSUBSCRIBE, json!({ "id": id }), 3)?["updateSubscription"]["subscribable"]
-                        ["viewerSubscription"])
+                    ("CLEAR", Some(id)) if scoped => s(&graphql_with(UNSUBSCRIBE, json!({ "id": id }), 3)?["updateSubscription"]
+                        ["subscribable"]["viewerSubscription"])
                     .to_string(),
+                    ("CLEAR", Some(id)) => unsubscribe_rest(&t.id, id)?,
                     _ => String::new(),
                 };
-                gh_with(&["api", "-X", "DELETE", &format!("notifications/threads/{}", t.id)], None, 3)?;
+                gh_with(&["api", "-X", finish, &format!("notifications/threads/{}", t.id)], None, 3)?;
                 sleep(Duration::from_millis(600));
-                if subscription == "UNSUBSCRIBED" { "unsubscribed and done".into() } else { "done".into() }
+                if subscription == "UNSUBSCRIBED" { format!("unsubscribed and {finished}") } else { finished.to_string() }
             }
         };
         println!("{action:5} {} {status}", t.key);
